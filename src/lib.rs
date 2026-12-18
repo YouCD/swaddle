@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -36,6 +36,75 @@ pub struct HaSettings {
     pub token: String,
     pub entity: String,
     pub enabled: bool,
+    /// 音频停止后延迟多少秒再关音响。`None` 时回退到 `server.inhibit_duration`。
+    #[serde(default)]
+    pub speaker_off_delay: Option<u64>,
+    /// 音频需持续多少秒才开音响（防瞬态声音误触发）。`None` 时为 `2 * server.sleep_duration`。
+    #[serde(default)]
+    pub speaker_on_confirm: Option<u64>,
+}
+
+/// 音响状态机：开音响前确认（防瞬态声音上电）+ 关音响前防抖（音频刚停不立即断电）。
+/// HA 调用失败时不修改状态，下一轮自动重试。
+#[derive(Debug, Default)]
+pub struct SpeakerState {
+    /// 当前认为音响是否已打开
+    pub on: bool,
+    /// 音频停止的时刻（off 防抖起点）
+    pub off_started: Option<Instant>,
+    /// 音频首次被检测到的时刻（on 确认起点）
+    pub audio_since: Option<Instant>,
+}
+
+impl SpeakerState {
+    /// 根据最新音频状态决定本轮应调用哪个 HA 服务（如有）。
+    /// `now` 显式传入以便单元测试控制时间。
+    pub fn update(
+        &mut self,
+        has_audio: bool,
+        on_confirm: Duration,
+        off_delay: Duration,
+        now: Instant,
+    ) -> Option<&'static str> {
+        if has_audio {
+            let confirming = !self.on && self.audio_since.is_none();
+            let first = *self.audio_since.get_or_insert(now);
+            if confirming && on_confirm > Duration::ZERO {
+                log::info!(
+                    "Audio detected; will turn speaker ON after {}s of sustained audio",
+                    on_confirm.as_secs()
+                );
+            }
+            if !self.on && now - first >= on_confirm {
+                Some("switch/turn_on")
+            } else {
+                None
+            }
+        } else {
+            self.audio_since = None;
+            if !self.on {
+                return None;
+            }
+            match self.off_started {
+                None => {
+                    self.off_started = Some(now);
+                    log::info!(
+                        "Audio stopped, will turn speaker off after {}s",
+                        off_delay.as_secs()
+                    );
+                    None
+                }
+                Some(t) if now - t >= off_delay => Some("switch/turn_off"),
+                Some(_) => None,
+            }
+        }
+    }
+
+    /// HA 服务调用成功后更新本地状态。
+    pub fn commit(&mut self, turned_on: bool) {
+        self.on = turned_on;
+        self.off_started = None;
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -258,9 +327,20 @@ impl IdleApp {
             }
         }
 
-        // 音响去抖状态
-        let mut speaker_on = false;
-        let mut speaker_off_started: Option<std::time::Instant> = None;
+        // 音响状态机（开/关防抖）
+        let mut speaker = SpeakerState::default();
+
+        // 音响防抖参数（与锁屏抑制参数解耦；未配置时从 server 派生默认值）
+        let (off_delay, on_confirm) = match &self.config.ha {
+            Some(ha) => (
+                Duration::from_secs(ha.speaker_off_delay.unwrap_or(self.config.server.inhibit_duration)),
+                Duration::from_secs(
+                    ha.speaker_on_confirm
+                        .unwrap_or(2 * self.config.server.sleep_duration),
+                ),
+            ),
+            None => (Duration::ZERO, Duration::ZERO),
+        };
 
         log::info!("Swaddle starting: monitoring PipeWire and MPRIS");
 
@@ -279,32 +359,22 @@ impl IdleApp {
             // 1. 音响控制（基于 PipeWire 活跃音频流，仅当配置了 HA 时）
             if let Some(ha) = &self.config.ha {
                 if ha.enabled {
-                    if has_audio {
-                        if !speaker_on {
-                            log::info!("Audio active, turning speaker ON");
-                            ha_speaker_call(ha, "switch/turn_on");
-                            speaker_on = true;
-                            speaker_off_started = None;
-                        }
-                    } else if speaker_on {
-                        match speaker_off_started {
-                            None => {
-                                speaker_off_started = Some(std::time::Instant::now());
-                                log::info!(
-                                    "Audio stopped, will turn speaker off after {}s",
-                                    self.config.server.inhibit_duration
-                                );
-                            }
-                            Some(t) => {
-                                if t.elapsed()
-                                    >= Duration::from_secs(self.config.server.inhibit_duration)
-                                {
-                                    log::info!("Turning speaker OFF");
-                                    ha_speaker_call(ha, "switch/turn_off");
-                                    speaker_on = false;
-                                    speaker_off_started = None;
+                    if let Some(service) =
+                        speaker.update(has_audio, on_confirm, off_delay, Instant::now())
+                    {
+                        if ha_speaker_call(ha, service) {
+                            log::info!(
+                                "{}",
+                                if service == "switch/turn_on" {
+                                    "Audio active, turning speaker ON"
+                                } else {
+                                    "Turning speaker OFF"
                                 }
-                            }
+                            );
+                            speaker.commit(service == "switch/turn_on");
+                        } else {
+                            // 失败时保持旧状态，下一轮自动重试
+                            log::error!("HA {service} failed; will retry next cycle");
                         }
                     }
                 }
@@ -341,8 +411,8 @@ impl IdleApp {
     }
 }
 
-/// 调用 Home Assistant 音响控制接口
-fn ha_speaker_call(ha: &HaSettings, service: &str) {
+/// 调用 Home Assistant 音响控制接口。成功返回 true，失败返回 false（由调用方决定是否重试）。
+fn ha_speaker_call(ha: &HaSettings, service: &str) -> bool {
     use std::time::Duration as StdDuration;
 
     let url = format!("{}/api/services/{}", ha.host.trim_end_matches('/'), service);
@@ -355,7 +425,7 @@ fn ha_speaker_call(ha: &HaSettings, service: &str) {
         Ok(c) => c,
         Err(e) => {
             log::error!("Failed to build HTTP client: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -365,11 +435,16 @@ fn ha_speaker_call(ha: &HaSettings, service: &str) {
         Ok(resp) => {
             if resp.status().is_success() {
                 log::info!("HA {} ok", service);
+                true
             } else {
                 log::error!("HA {} returned status {}", service, resp.status());
+                false
             }
         }
-        Err(e) => log::error!("HA call failed ({}): {}", service, e),
+        Err(e) => {
+            log::error!("HA call failed ({}): {}", service, e);
+            false
+        }
     }
 }
 
@@ -431,19 +506,15 @@ fn run_pipewire_monitor(
                             .add_listener_local()
                             .info(move |info| {
                                 let id = info.id();
+                                // 只认真正在出声的 Running 状态；Idle 是应用常驻的静音流
+                                // （如钉钉提示音流），算作活跃会导致 swayidle 永远不启动
                                 let is_running =
                                     matches!(info.state(), pw::node::NodeState::Running);
-                                let is_idle = matches!(info.state(), pw::node::NodeState::Idle);
 
-                                log::debug!(
-                                    "Audio flow info: id={} running={} idle={}",
-                                    id,
-                                    is_running,
-                                    is_idle
-                                );
+                                log::debug!("Audio flow info: id={} running={}", id, is_running);
 
                                 let mut st = st.lock().unwrap();
-                                if is_running || is_idle {
+                                if is_running {
                                     st.active_flows.insert(id);
                                 } else {
                                     st.active_flows.remove(&id);

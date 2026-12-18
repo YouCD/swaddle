@@ -27,6 +27,145 @@ fn new_test_app() -> Option<IdleApp> {
 }
 
 #[test]
+fn test_speaker_state_machine() {
+    let base = std::time::Instant::now();
+    let on_confirm = Duration::from_secs(10);
+    let off_delay = Duration::from_secs(25);
+    let mut s = swaddle::SpeakerState::default();
+
+    // 无音频 -> 无动作
+    assert_eq!(s.update(false, on_confirm, off_delay, base), None);
+
+    // 音频刚开始，确认窗口未到 -> 无动作
+    assert_eq!(s.update(true, on_confirm, off_delay, base), None);
+    assert_eq!(
+        s.update(true, on_confirm, off_delay, base + Duration::from_secs(9)),
+        None
+    );
+
+    // 确认窗口到达 -> 开音响
+    assert_eq!(
+        s.update(true, on_confirm, off_delay, base + Duration::from_secs(10)),
+        Some("switch/turn_on")
+    );
+    s.commit(true);
+    assert!(s.on);
+
+    // 持续有声音 -> 不重复调用
+    assert_eq!(
+        s.update(true, on_confirm, off_delay, base + Duration::from_secs(60)),
+        None
+    );
+
+    // 音频停止 -> 进入 off 防抖，不立即调用
+    let stopped = base + Duration::from_secs(120);
+    assert_eq!(s.update(false, on_confirm, off_delay, stopped), None);
+    assert!(s.off_started.is_some());
+
+    // off 防抖窗口内 -> 仍不调用
+    assert_eq!(
+        s.update(false, on_confirm, off_delay, stopped + Duration::from_secs(24)),
+        None
+    );
+
+    // 防抖窗口到达 -> 关音响
+    assert_eq!(
+        s.update(false, on_confirm, off_delay, stopped + Duration::from_secs(25)),
+        Some("switch/turn_off")
+    );
+    s.commit(false);
+    assert!(!s.on);
+}
+
+#[test]
+fn test_speaker_transient_blip_ignored() {
+    let base = std::time::Instant::now();
+    let on_confirm = Duration::from_secs(10);
+    let off_delay = Duration::from_secs(25);
+    let mut s = swaddle::SpeakerState::default();
+
+    // 5 秒瞬态声音（短于确认窗口）-> 音响始终不开
+    assert_eq!(s.update(true, on_confirm, off_delay, base), None);
+    assert_eq!(
+        s.update(true, on_confirm, off_delay, base + Duration::from_secs(5)),
+        None
+    );
+    assert_eq!(
+        s.update(false, on_confirm, off_delay, base + Duration::from_secs(6)),
+        None
+    );
+    assert!(!s.on);
+    assert!(s.off_started.is_none());
+
+    // on_confirm = 0 保持旧的立即行为
+    assert_eq!(
+        s.update(true, Duration::ZERO, off_delay, base),
+        Some("switch/turn_on")
+    );
+}
+
+#[test]
+fn test_ha_config_new_optional_fields() {
+    let temp_dir = env::temp_dir().join(format!("swaddle_ha_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let config_path = temp_dir.join("config.toml");
+
+    // 旧格式配置（无新字段）仍能解析，新字段为 None（回退默认值）
+    let legacy = "\
+debug = false
+
+[server]
+inhibit_duration = 25
+sleep_duration = 5
+
+[ha]
+host = \"http://127.0.0.1:8123\"
+token = \"test-token\"
+entity = \"switch.speaker\"
+enabled = true
+
+[swayidle]
+config_path = \"/tmp/swayidle.conf\"
+enabled = false
+";
+    fs::write(&config_path, legacy).unwrap();
+    let config = read_config(Some(config_path.clone())).unwrap();
+    let ha = config.ha.expect("ha section should parse");
+    assert!(ha.enabled);
+    assert_eq!(ha.speaker_off_delay, None, "missing field should default to None");
+    assert_eq!(ha.speaker_on_confirm, None, "missing field should default to None");
+
+    // 新字段正确解析
+    let full = "\
+debug = false
+
+[server]
+inhibit_duration = 25
+sleep_duration = 5
+
+[ha]
+host = \"http://127.0.0.1:8123\"
+token = \"test-token\"
+entity = \"switch.speaker\"
+enabled = true
+speaker_off_delay = 10
+speaker_on_confirm = 8
+
+[swayidle]
+config_path = \"/tmp/swayidle.conf\"
+enabled = false
+";
+    fs::write(&config_path, full).unwrap();
+    let config = read_config(Some(config_path.clone())).unwrap();
+    let ha = config.ha.expect("ha section should parse");
+    assert_eq!(ha.speaker_off_delay, Some(10));
+    assert_eq!(ha.speaker_on_confirm, Some(8));
+
+    fs::remove_dir_all(&temp_dir).ok();
+}
+
+#[test]
 fn test_config_lifecycle() {
     let temp_dir = env::temp_dir().join(format!("swaddle_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);

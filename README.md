@@ -62,6 +62,10 @@ host = "http://192.168.1.1:8123"
 token = "your-long-lived-access-token"
 entity = "switch.my_speaker"
 enabled = true
+# 可选：音频停止后延迟多少秒再关音响（默认 server.inhibit_duration）
+speaker_off_delay = 10
+# 可选：音频需持续多少秒才开音响，防瞬态声音误触发（默认 2 × server.sleep_duration）
+speaker_on_confirm = 10
 
 [swayidle]
 config_path = "/home/you/.config/sway/swayidle.conf"
@@ -81,6 +85,8 @@ The `ha` section is optional — omit it to disable speaker control.
 |ha.token|string|Home Assistant long-lived access token|
 |ha.entity|string|entity id of the speaker switch|
 |ha.enabled|boolean|enable / disable speaker control|
+|ha.speaker_off_delay|integer (optional)|seconds to wait after audio stops before turning the speaker off (debounce). Defaults to `server.inhibit_duration`|
+|ha.speaker_on_confirm|integer (optional)|seconds of sustained audio required before turning the speaker on, so transient blips don't power it. Defaults to `2 × server.sleep_duration`; set to `0` for immediate|
 |swayidle|table|swayidle process management section||
 |swayidle.config_path|string|path to the swayidle config file to run with|
 |swayidle.enabled|boolean|enable / disable swayidle management|
